@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import time
 
 import httpx
@@ -229,6 +230,7 @@ class Translator:
         if self._extra_body:
             log.info(f"Translator extra_body: {self._extra_body}")
         self._system_prompt_template = system_prompt or DEFAULT_PROMPT
+        self._state_lock = threading.RLock()
         self._context_turns = 0
         self._history = []  # list of (source_text, translated_text)
         self._last_prompt_tokens = 0
@@ -237,7 +239,8 @@ class Translator:
     @property
     def last_usage(self):
         """(prompt_tokens, completion_tokens) from last translate call."""
-        return self._last_prompt_tokens, self._last_completion_tokens
+        with self._state_lock:
+            return self._last_prompt_tokens, self._last_completion_tokens
 
     def set_target_language(self, target_language: str):
         self._target_language = target_language
@@ -247,18 +250,22 @@ class Translator:
         self._client = self._client.copy(timeout=timeout)
 
     def set_context_turns(self, n: int):
-        self._context_turns = n
-        if n == 0:
-            self._history.clear()
+        with self._state_lock:
+            self._context_turns = n
+            if n == 0:
+                self._history.clear()
 
     def clear_history(self):
-        self._history.clear()
+        with self._state_lock:
+            self._history.clear()
 
     def _format_context(self) -> str:
-        if self._context_turns <= 0 or not self._history:
-            return ""
+        with self._state_lock:
+            if self._context_turns <= 0 or not self._history:
+                return ""
+            recent = list(self._history[-self._context_turns:])
         lines = []
-        for src, tgt in self._history[-self._context_turns:]:
+        for src, tgt in recent:
             lines.append(f"Source: {src}")
             lines.append(f"Translation: {tgt}")
             lines.append("")
@@ -280,6 +287,7 @@ class Translator:
         t._overrides = dict(self._overrides)
         t._extra_body = dict(self._extra_body)
         t._system_prompt_template = self._system_prompt_template
+        t._state_lock = threading.RLock()
         t._context_turns = 0
         t._history = []
         t._last_prompt_tokens = 0
@@ -308,23 +316,27 @@ class Translator:
         else:
             msgs = [{"role": "system", "content": system_prompt}]
             # Append recent history as context
-            if (
-                self._context_turns > 0
-                and self._history
-                and "{context}" not in self._system_prompt_template
-            ):
-                for src, tgt in self._history[-self._context_turns:]:
-                    msgs.append({"role": "user", "content": src})
-                    msgs.append({"role": "assistant", "content": tgt})
+            with self._state_lock:
+                recent = (
+                    list(self._history[-self._context_turns:])
+                    if self._context_turns > 0
+                    and self._history
+                    and "{context}" not in self._system_prompt_template
+                    else []
+                )
+            for src, tgt in recent:
+                msgs.append({"role": "user", "content": src})
+                msgs.append({"role": "assistant", "content": tgt})
             msgs.append({"role": "user", "content": text})
         return msgs
 
     def _append_history(self, text, result):
-        if self._context_turns > 0 and result:
-            self._history.append((text, result))
-            max_keep = self._context_turns + 2
-            if len(self._history) > max_keep:
-                self._history = self._history[-self._context_turns:]
+        with self._state_lock:
+            if self._context_turns > 0 and result:
+                self._history.append((text, result))
+                max_keep = self._context_turns + 2
+                if len(self._history) > max_keep:
+                    self._history = self._history[-self._context_turns:]
 
     def _build_request_kwargs(self, system_prompt, text, stream=False):
         kwargs = dict(

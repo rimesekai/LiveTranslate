@@ -4,7 +4,7 @@ import os
 import psutil
 from i18n import t, LANGUAGES
 from PyQt6.QtCore import QPoint, QPropertyAnimation, QEasingCurve, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QCursor, QFont
+from PyQt6.QtGui import QCursor, QFont, QFontMetrics
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -879,12 +879,49 @@ class DragHandle(QWidget):
         )
 
 
+class _DraftLabel(QLabel):
+    """Single-line live draft strip that left-elides long ongoing speech."""
+
+    def __init__(self, parent=None):
+        super().__init__("", parent)
+        self._full_text = ""
+        self.setWordWrap(False)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(18)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def set_draft_text(self, text: str):
+        normalized = " ".join((text or "").split())
+        if normalized == self._full_text:
+            return
+        self._full_text = normalized
+        self._refresh_elided()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refresh_elided()
+
+    def _refresh_elided(self):
+        if not self._full_text:
+            self.setText("")
+            return
+        display = f"⋯ {self._full_text}"
+        avail = max(self.width() - 4, 24)
+        elided = QFontMetrics(self.font()).elidedText(
+            display, Qt.TextElideMode.ElideLeft, avail
+        )
+        self.setText(elided)
+
+
 class SubtitleOverlay(QWidget):
     """Chat-style overlay window for displaying live transcription."""
 
     add_message_signal = pyqtSignal(int, str, str, str, float)
     update_translation_signal = pyqtSignal(int, str, float)
     update_streaming_signal = pyqtSignal(int, str)
+    update_draft_signal = pyqtSignal(str)
     clear_signal = pyqtSignal()
     # Monitor signals (thread-safe)
     update_monitor_signal = pyqtSignal(float, float, object)
@@ -921,6 +958,7 @@ class SubtitleOverlay(QWidget):
         self.add_message_signal.connect(self._on_add_message)
         self.update_translation_signal.connect(self._on_update_translation)
         self.update_streaming_signal.connect(self._on_update_streaming)
+        self.update_draft_signal.connect(self._on_update_draft)
         self.clear_signal.connect(self._on_clear)
         self.update_monitor_signal.connect(self._on_update_monitor)
         self.update_stats_signal.connect(self._on_update_stats)
@@ -1011,7 +1049,19 @@ class SubtitleOverlay(QWidget):
         container_layout.addWidget(self._scroll)
 
         grip_row = QHBoxLayout()
-        grip_row.addStretch()
+        grip_row.setContentsMargins(6, 0, 2, 0)
+        grip_row.setSpacing(4)
+        self._draft_label = _DraftLabel()
+        self._draft_label.setFont(
+            QFont(
+                DEFAULT_STYLE["original_font_family"],
+                max(8, DEFAULT_STYLE["original_font_size"] - 1),
+            )
+        )
+        self._draft_label.setStyleSheet(
+            f"background: transparent; color: {_hex_to_rgba(DEFAULT_STYLE['original_color'], 155)};"
+        )
+        grip_row.addWidget(self._draft_label, 1)
         self._grip = QSizeGrip(self)
         self._grip.setFixedSize(16, 16)
         self._grip.setStyleSheet("background: transparent;")
@@ -1125,7 +1175,12 @@ class SubtitleOverlay(QWidget):
             anim.start()
 
     def set_mode(self, mode: str):
+        compact = mode == "compact"
         self._handle.set_mode(mode)
+        self._monitor.setVisible(not compact)
+        ChatMessage._compact_mode = compact
+        if compact:
+            self.resize(self.width(), self.minimumHeight())
 
     def set_subtitle_checked(self, checked: bool):
         self._handle.set_subtitle_checked(checked)
@@ -1170,12 +1225,17 @@ class SubtitleOverlay(QWidget):
         if msg:
             msg.update_streaming(partial_text)
 
+    @pyqtSlot(str)
+    def _on_update_draft(self, text: str):
+        self._draft_label.set_draft_text(text)
+
     @pyqtSlot()
     def _on_clear(self):
         for msg in self._messages.values():
             self._msg_layout.removeWidget(msg)
             msg.deleteLater()
         self._messages.clear()
+        self._draft_label.set_draft_text("")
 
     def _scroll_to_bottom(self):
         if not self._handle.auto_scroll:
@@ -1203,6 +1263,13 @@ class SubtitleOverlay(QWidget):
         ChatMessage._current_style = s
         for msg in self._messages.values():
             msg.apply_style(s)
+        # Update live draft strip font and muted light-gray color
+        self._draft_label.setFont(
+            QFont(s["original_font_family"], max(8, s["original_font_size"] - 1))
+        )
+        draft_rgba = _hex_to_rgba(s["original_color"], 155)
+        self._draft_label.setStyleSheet(f"background: transparent; color: {draft_rgba};")
+        self._draft_label._refresh_elided()
 
     def export_messages(self, mode: str, parent=None):
         """Export captured messages to a .txt file.
@@ -1261,6 +1328,9 @@ class SubtitleOverlay(QWidget):
 
     def update_streaming(self, msg_id, partial_text):
         self.update_streaming_signal.emit(msg_id, partial_text)
+
+    def update_draft(self, text: str):
+        self.update_draft_signal.emit(text or "")
 
     def update_monitor(self, rms, vad_conf, mic_rms=None):
         self.update_monitor_signal.emit(rms, vad_conf, mic_rms)

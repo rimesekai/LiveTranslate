@@ -1,8 +1,38 @@
 import logging
 import gc
 import os
+import site
+import sys
+from pathlib import Path
 
 import numpy as np
+
+
+def _register_nvidia_dll_dirs():
+    """Register venv nvidia/*/bin directories on Windows for ctranslate2 CUDA 12 DLLs."""
+    if sys.platform != "win32":
+        return
+    roots = [Path(sp) for sp in site.getsitepackages()]
+    roots.append(Path(sys.prefix) / "Lib" / "site-packages")
+    seen = set()
+    for root in roots:
+        nvidia_dir = root / "nvidia"
+        if not nvidia_dir.is_dir():
+            continue
+        for sub in ("cublas", "cudnn", "cuda_runtime", "cuda_nvrtc"):
+            bin_dir = nvidia_dir / sub / "bin"
+            if bin_dir.is_dir():
+                resolved = str(bin_dir.resolve())
+                if resolved not in seen:
+                    seen.add(resolved)
+                    try:
+                        os.add_dll_directory(resolved)
+                    except OSError:
+                        pass
+                    os.environ["PATH"] = resolved + os.pathsep + os.environ.get("PATH", "")
+
+
+_register_nvidia_dll_dirs()
 from faster_whisper import WhisperModel
 
 from translator import LANGUAGE_DISPLAY
@@ -132,6 +162,7 @@ class ASREngine:
             beam_size=5,
             vad_filter=False,
             word_timestamps=word_timestamps,
+            condition_on_previous_text=False,
         )
 
         text_parts = []

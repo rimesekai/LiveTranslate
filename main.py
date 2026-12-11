@@ -227,7 +227,8 @@ class LiveTranslateApp:
         self._capture_thread = None
         self._asr_thread = None
         self._asr_queue = queue.Queue(maxsize=16)
-        self._tl_executor = ThreadPoolExecutor(max_workers=8)
+        self._primary_tl_executor = ThreadPoolExecutor(max_workers=1)
+        self._tl_executor = ThreadPoolExecutor(max_workers=max(8, 1))
 
         self._transcript = TranscriptWriter(Path(__file__).parent / "transcripts")
 
@@ -264,6 +265,12 @@ class LiveTranslateApp:
         self._last_interim_samples = 0
         self._last_interim_check_time = 0.0
         self._interim_committed_tail = ""
+
+        # Live draft ASR preview state (UI-only, never committed or translated)
+        self._live_draft_enabled = True
+        self._draft_interval = 0.9
+        self._last_draft_samples = 0
+        self._last_draft_check_time = 0.0
 
     def set_overlay(self, overlay: SubtitleOverlay):
         self._overlay = overlay
@@ -321,6 +328,12 @@ class LiveTranslateApp:
             self._incremental_enabled = settings["incremental_asr"]
         if "interim_interval" in settings:
             self._interim_interval = settings["interim_interval"]
+        if "live_draft" in settings:
+            self._live_draft_enabled = bool(settings["live_draft"])
+            if not self._live_draft_enabled:
+                self._clear_draft()
+        if "draft_interval" in settings:
+            self._draft_interval = float(settings["draft_interval"])
         if "target_language" in settings:
             self._target_language = settings["target_language"]
             if self._overlay:
@@ -558,6 +571,7 @@ class LiveTranslateApp:
         self._last_interim_samples = 0
         self._last_interim_check_time = 0.0
         self._interim_committed_tail = ""
+        self._reset_draft_state()
         self._vad.flush()
         self._vad._reset()
 
@@ -1167,6 +1181,7 @@ class LiveTranslateApp:
         if self._running:
             return
         n = len(self._subwin.get_target_languages()) if self._subwin else 1
+        self._primary_tl_executor = ThreadPoolExecutor(max_workers=1)
         self._tl_executor = ThreadPoolExecutor(max_workers=max(8, n + 1))
         self._asr_queue = queue.Queue(maxsize=16)
         self._running = True
@@ -1219,6 +1234,8 @@ class LiveTranslateApp:
         self._last_interim_samples = 0
         self._last_interim_check_time = 0.0
         self._interim_committed_tail = ""
+        self._reset_draft_state()
+        self._primary_tl_executor.shutdown(wait=True)
         self._tl_executor.shutdown(wait=True)
         self._transcript.close()
         if self._mem_periodic_timer is not None:
@@ -1244,6 +1261,7 @@ class LiveTranslateApp:
         self._last_interim_samples = 0
         self._last_interim_check_time = 0.0
         self._interim_committed_tail = ""
+        self._reset_draft_state()
         if self._overlay:
             self._overlay.update_monitor(0.0, 0.0)
         log.info("Pipeline paused")
@@ -1260,8 +1278,10 @@ class LiveTranslateApp:
         try:
             result, asr_ms = self._run_asr(speech_segment, "segment")
         except Exception as e:
+            self._clear_draft()
             log.error(f"ASR error: {e}", exc_info=True)
             return
+        self._clear_draft()
         if asr_ms == 0:
             return
         if asr_ms > 10000:
@@ -1344,7 +1364,7 @@ class LiveTranslateApp:
                     self._subwin.update_text(original_text, {target_lang: original_text})
         else:
             try:
-                self._tl_executor.submit(
+                self._primary_tl_executor.submit(
                     self._translate_async, msg_id, original_text, source_lang,
                     extra_langs or None,
                 )
@@ -1452,6 +1472,10 @@ class LiveTranslateApp:
         sentences = self._split_sentences(full_text, result["language"])
         split_ms = (time.perf_counter() - split_start) * 1000
         if len(sentences) <= 1:
+            if self._live_draft_enabled and self._overlay:
+                draft = (self._interim_pending + full_text).strip()
+                if draft:
+                    self._overlay.update_draft(draft)
             return False
         log.debug(f"Interim split [{result['language']}] ({split_ms:.1f}ms): {len(sentences)} parts -> {sentences}")
 
@@ -1523,6 +1547,9 @@ class LiveTranslateApp:
         self._interim_committed_tail = committed_text[-50:] if len(committed_text) > 50 else committed_text
 
         self._interim_active = True
+        if self._live_draft_enabled and self._overlay:
+            tail_draft = (self._interim_pending + sentences[-1].strip()).strip()
+            self._overlay.update_draft(tail_draft)
         log.info(f"Interim ASR: committed {len(complete)} sentence(s), trimmed {trim_samples / 16000:.2f}s")
         return True
 
@@ -1572,7 +1599,7 @@ class LiveTranslateApp:
                     self._subwin.update_text(original_text, {target_lang: original_text})
         else:
             try:
-                self._tl_executor.submit(self._translate_async, msg_id, original_text, source_lang, extra_langs or None)
+                self._primary_tl_executor.submit(self._translate_async, msg_id, original_text, source_lang, extra_langs or None)
             except RuntimeError:
                 log.warning("Translation executor shut down, skipping")
     def _process_interim_final(self, speech_segment):
@@ -1583,8 +1610,10 @@ class LiveTranslateApp:
         try:
             result, asr_ms = self._run_asr(speech_segment, "interim_final")
         except Exception as e:
+            self._clear_draft()
             log.error(f"Interim final ASR error: {e}", exc_info=True)
             return
+        self._clear_draft()
         if asr_ms == 0:
             return
 
@@ -1631,6 +1660,8 @@ class LiveTranslateApp:
         while self._running:
             item = self._audio.get_audio(timeout=1.0)
             if item is None:
+                if self._overlay and not self._paused:
+                    self._overlay.update_monitor(0.0, 0.0)
                 if self._vad._is_speaking and not self._paused:
                     n = self._vad._get_effective_silence_limit() + 1
                     for _ in range(n):
@@ -1655,17 +1686,28 @@ class LiveTranslateApp:
                 speech_segment = self._vad.process_chunk(chunk)
 
             if speech_segment is None:
-                # Still accumulating — check for interim ASR
-                if (self._incremental_enabled and self._asr_ready
-                        and self._vad._is_speaking):
+                # Still accumulating — check for interim ASR or live draft preview
+                if self._asr_ready and self._vad._is_speaking:
                     buf_samples = self._vad._speech_samples
                     total_dur = buf_samples / 16000
-                    elapsed = (buf_samples - self._last_interim_samples) / 16000
                     now = time.perf_counter()
-                    cooldown = now - self._last_interim_check_time
-                    if total_dur >= self._interim_interval and elapsed >= self._interim_interval and cooldown >= 1.0:
-                        self._last_interim_check_time = now
-                        self._enqueue_asr("interim", None)
+                    if self._incremental_enabled:
+                        elapsed = (buf_samples - self._last_interim_samples) / 16000
+                        cooldown = now - self._last_interim_check_time
+                        if total_dur >= self._interim_interval and elapsed >= self._interim_interval and cooldown >= 1.0:
+                            self._last_interim_check_time = now
+                            self._enqueue_asr("interim", None)
+                    elif self._live_draft_enabled:
+                        elapsed = (buf_samples - self._last_draft_samples) / 16000
+                        cooldown = now - self._last_draft_check_time
+                        if (
+                            total_dur >= 0.8
+                            and elapsed >= self._draft_interval
+                            and cooldown >= 0.7
+                            and self._asr_queue.empty()
+                        ):
+                            self._last_draft_check_time = now
+                            self._enqueue_asr("draft", None)
                 continue
 
             if not self._asr_ready:
@@ -1675,6 +1717,8 @@ class LiveTranslateApp:
             self._enqueue_asr("vad_flush", speech_segment)
 
     def _enqueue_asr(self, seg_type: str, segment):
+        if seg_type == "draft" and not self._asr_queue.empty():
+            return
         try:
             self._asr_queue.put_nowait((seg_type, segment))
         except queue.Full:
@@ -1717,11 +1761,92 @@ class LiveTranslateApp:
                 self._last_interim_samples = 0
                 self._last_interim_check_time = 0.0
                 self._interim_committed_tail = ""
+                self._reset_draft_state()
             elif seg_type == "interim":
                 self._drain_interim_duplicates()
                 self._do_interim_asr()
                 with self._vad_lock:
                     self._last_interim_samples = self._vad._speech_samples
+            elif seg_type == "draft":
+                if self._drain_draft_yields_to_higher_priority():
+                    continue
+                self._do_draft_asr()
+                with self._vad_lock:
+                    self._last_draft_samples = self._vad._speech_samples
+
+    def _clear_draft(self):
+        if self._overlay:
+            self._overlay.update_draft("")
+
+    def _reset_draft_state(self):
+        self._last_draft_samples = 0
+        self._last_draft_check_time = 0.0
+        self._clear_draft()
+
+    def _drain_draft_yields_to_higher_priority(self) -> bool:
+        """Drop redundant draft items and yield if any vad_flush/interim/stop is waiting."""
+        kept = []
+        should_yield = False
+        while True:
+            try:
+                item = self._asr_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is None or item[0] != "draft":
+                kept.append(item)
+                should_yield = True
+        for item in kept:
+            self._asr_queue.put(item)
+        return should_yield
+
+    def _do_draft_asr(self) -> str:
+        """Run preview-only ASR on current VAD buffer and update UI draft strip."""
+        if not self._live_draft_enabled or self._paused or not self._running:
+            return ""
+        with self._vad_lock:
+            if not self._vad._is_speaking:
+                return ""
+            peek = self._vad.peek_buffer()
+        if peek is None:
+            return ""
+        audio, duration = peek
+        if duration < 0.8:
+            return ""
+
+        try:
+            result, asr_ms = self._run_asr(audio, "draft")
+        except Exception as e:
+            log.debug(f"Draft ASR error: {e}")
+            return ""
+
+        if asr_ms == 0 or result is None:
+            return ""
+
+        # Discard stale draft if speech ended or a higher-priority task queued while running
+        if not self._running or self._paused or not self._asr_queue.empty():
+            return ""
+        with self._vad_lock:
+            if not self._vad._is_speaking:
+                return ""
+
+        draft_text = result["text"].strip()
+        if not draft_text or not any(c.isalnum() for c in draft_text):
+            return ""
+
+        draft_text = self._strip_committed_overlap(draft_text)
+        if self._interim_pending:
+            draft_text = self._interim_pending + draft_text
+        if not draft_text or not any(c.isalnum() for c in draft_text):
+            return ""
+
+        asr_lang_setting = self._panel.get_settings().get("asr_language", "auto") if self._panel else "auto"
+        if asr_lang_setting != "auto" and result["language"] != asr_lang_setting:
+            return ""
+
+        log.debug(f"Draft ASR [{result['language']}] ({asr_ms:.0f}ms): {draft_text}")
+        if self._overlay:
+            self._overlay.update_draft(draft_text)
+        return draft_text
 
     def _drain_interim_duplicates(self):
         while True:
@@ -1858,6 +1983,8 @@ def main():
                 overlay.move(geo.right() - overlay.width() - 20, geo.bottom() - overlay.height() - 60)
         if ow and oh:
             overlay.resize(ow, oh)
+        if saved.get("overlay_mode") == "compact":
+            overlay.set_mode("compact")
     overlay.show()
 
     # Subtitle window
@@ -1969,7 +2096,14 @@ def main():
         })
         _save_settings(settings)
 
+    def _save_overlay_mode(mode):
+        settings = panel.get_settings()
+        settings["overlay_mode"] = mode
+        panel._current_settings["overlay_mode"] = mode
+        _save_settings(settings)
+
     overlay.position_changed.connect(_save_overlay_pos)
+    overlay.mode_changed.connect(_save_overlay_mode)
 
     subwin_toggle_action = QAction(t("subwin_show"), checkable=True)
 

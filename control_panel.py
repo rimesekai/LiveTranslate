@@ -526,6 +526,25 @@ class ControlPanel(QWidget):
         timing_layout.addWidget(QLabel(t("label_interim_interval")), 5, 0)
         timing_layout.addWidget(self._interim_interval_spin, 5, 1)
 
+        self._live_draft_cb = QCheckBox(t("label_live_draft"))
+        self._live_draft_cb.setToolTip(t("live_draft_tooltip"))
+        self._live_draft_cb.setChecked(s.get("live_draft", True))
+        self._live_draft_cb.toggled.connect(self._on_timing_changed)
+        self._live_draft_cb.toggled.connect(self._auto_save)
+        timing_layout.addWidget(self._live_draft_cb, 6, 0)
+
+        self._draft_interval_spin = QDoubleSpinBox()
+        self._draft_interval_spin.setRange(0.5, 5.0)
+        self._draft_interval_spin.setSingleStep(0.1)
+        self._draft_interval_spin.setValue(s.get("draft_interval", 0.9))
+        self._draft_interval_spin.setSuffix(" s")
+        self._draft_interval_spin.setEnabled(s.get("live_draft", True))
+        self._draft_interval_spin.valueChanged.connect(self._on_timing_changed)
+        self._draft_interval_spin.valueChanged.connect(self._auto_save)
+        self._live_draft_cb.toggled.connect(self._draft_interval_spin.setEnabled)
+        timing_layout.addWidget(QLabel(t("label_draft_interval")), 7, 0)
+        timing_layout.addWidget(self._draft_interval_spin, 7, 1)
+
         layout.addWidget(timing_group)
 
         layout.addStretch()
@@ -1386,6 +1405,9 @@ class ControlPanel(QWidget):
         self._current_settings["silence_duration"] = round(self._silence_duration.value(), 2)
         self._current_settings["incremental_asr"] = self._incremental_asr_cb.isChecked()
         self._current_settings["interim_interval"] = round(self._interim_interval_spin.value(), 2)
+        if hasattr(self, "_live_draft_cb"):
+            self._current_settings["live_draft"] = self._live_draft_cb.isChecked()
+            self._current_settings["draft_interval"] = round(self._draft_interval_spin.value(), 2)
 
     def _on_ui_lang_changed(self, index):
         lang = "en" if index == 0 else "zh"
@@ -1502,6 +1524,73 @@ class ControlPanel(QWidget):
         }
         log.info(f"Settings applied: {safe}")
         self.settings_changed.emit(dict(self._current_settings))
+
+    def _refresh_audio_devices(self):
+        """Refresh output/input device combo boxes with live system endpoints."""
+        try:
+            from audio_capture import list_output_devices, list_input_devices
+        except Exception:
+            return
+
+        if hasattr(self, "_audio_device"):
+            cur_idx = self._audio_device.currentIndex()
+            cur_text = self._audio_device.currentText() if cur_idx >= 2 else None
+            try:
+                outputs = list_output_devices()
+            except Exception:
+                outputs = None
+            if outputs is not None:
+                self._audio_device.blockSignals(True)
+                try:
+                    self._audio_device.clear()
+                    self._audio_device.addItem(t("audio_disabled"))
+                    self._audio_device.addItem(t("system_default"))
+                    for name in outputs:
+                        self._audio_device.addItem(name)
+                    if cur_idx == 0:
+                        self._audio_device.setCurrentIndex(0)
+                    elif cur_idx == 1 or cur_text is None:
+                        self._audio_device.setCurrentIndex(1)
+                    else:
+                        idx = self._audio_device.findText(cur_text)
+                        if idx < 0:
+                            self._audio_device.addItem(cur_text)
+                            idx = self._audio_device.count() - 1
+                        self._audio_device.setCurrentIndex(idx)
+                finally:
+                    self._audio_device.blockSignals(False)
+
+        if hasattr(self, "_mic_device"):
+            cur_idx = self._mic_device.currentIndex()
+            cur_text = self._mic_device.currentText() if cur_idx >= 2 else None
+            try:
+                inputs = list_input_devices()
+            except Exception:
+                inputs = None
+            if inputs is not None:
+                self._mic_device.blockSignals(True)
+                try:
+                    self._mic_device.clear()
+                    self._mic_device.addItem(t("mic_disabled"))
+                    self._mic_device.addItem(t("system_default"))
+                    for name in inputs:
+                        self._mic_device.addItem(name)
+                    if cur_idx == 0:
+                        self._mic_device.setCurrentIndex(0)
+                    elif cur_idx == 1 or cur_text is None:
+                        self._mic_device.setCurrentIndex(1)
+                    else:
+                        idx = self._mic_device.findText(cur_text)
+                        if idx < 0:
+                            self._mic_device.addItem(cur_text)
+                            idx = self._mic_device.count() - 1
+                        self._mic_device.setCurrentIndex(idx)
+                finally:
+                    self._mic_device.blockSignals(False)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_audio_devices()
 
     def get_settings(self):
         return dict(self._current_settings)

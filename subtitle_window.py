@@ -786,9 +786,9 @@ class SubtitleWindow(QWidget):
         # Qt resets the extended style across hide/show, so re-assert it here.
         self._apply_click_through()
 
-    # --- Middle-click drag ---
+    # --- Left/Middle-click drag ---
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.MiddleButton:
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             self._drag_pos = (
                 event.globalPosition().toPoint()
                 - self.frameGeometry().topLeft()
@@ -796,12 +796,14 @@ class SubtitleWindow(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._drag_pos and event.buttons() & Qt.MouseButton.MiddleButton:
+        if self._drag_pos and (
+            event.buttons() & (Qt.MouseButton.LeftButton | Qt.MouseButton.MiddleButton)
+        ):
             self.move(event.globalPosition().toPoint() - self._drag_pos)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.MiddleButton:
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             if self._drag_pos:
                 self._drag_pos = None
                 self.position_changed.emit()
