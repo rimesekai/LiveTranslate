@@ -10,6 +10,9 @@ models/
 logs/
 docs/
 transcripts/
+tools/
+bootstrap.ps1
+PROJECT_HANDOFF.md
 user_settings.json
 
 # IDE

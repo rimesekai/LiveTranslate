@@ -1,6 +1,29 @@
-# LiveTranslate
+# LiveTranslate（神椿特化版 / Kamitsubaki Edition）
 
 [English](README.md) | **中文**
+
+> 本仓库 Fork 自开源项目 [TheDeathDragon/LiveTranslate](https://github.com/TheDeathDragon/LiveTranslate)（MIT License），在保留全部上游功能的基础上，针对 **神椿系（KAMITSUBAKI / V.W.P）日语直播同传** 与日常观播体验进行了深度特化与稳定性增强。
+
+## 神椿特化与增强特性
+
+- **神椿同传术语库与 Kotoba-Whisper 同音纠错**：内置 [glossaries/kamitsubaki.md](glossaries/kamitsubaki.md) 与一键同步脚本 [sync_glossary.py](sync_glossary.py)，覆盖 V.W.P 五魔女、神椿/深脊界/少女革命计划/同位体、Live/专辑专名与常见 ASR 同音错字（含 `p/f/h` 音变还原与防脑补护栏）。
+- **实时日文草稿条（Live Draft）**：说话期间在悬浮窗底部实时预览浅灰色日文识别草稿（默认 `0.9s` 刷新，支持在设置中开关与调速），定稿后立即清空，兼顾低延迟与完整上下文质量。
+- **主翻译单线程保序 + 线程安全上下文**：主翻译队列严格按发言顺序执行，`Translator` 历史记录读写加锁保护，避免并发乱序污染上下文。
+- **耳机 / USB 声卡热插拔自动恢复**：基于 Windows Core Audio（`IMMDeviceEnumerator` + `IMMNotificationClient`）实时监听默认设备切换与端点插拔（含换口重插、同口重插与死流检测），自动重建 WASAPI Loopback 采集流，打开设置面板时同步刷新实时设备列表。
+- **Kotoba-Whisper 与 RTX 50 系列适配**：`asr_engine.py` 自动注册 venv 内 CUDA 12 DLL 目录并关闭 `condition_on_previous_text` 防止歌回/BGM 复读；提供 [user_settings.kamitsubaki.example.json](user_settings.kamitsubaki.example.json) 脱敏预设（VAD `1.4s / 10.0s / fixed 0.9s` + DeepSeek / Ollama 模板）。
+- **无黑框启动与 UI 细节优化**：新增 [launch_silent.pyw](launch_silent.pyw) 无控制台启动器（兼容 `pythonw.exe` 子进程）、[start_with_ollama.bat](start_with_ollama.bat)、`compact` 紧凑模式记忆持久化及字幕窗口左键拖动支持。
+
+### 神椿特化版快速配置
+
+1. 克隆本仓库并按下方「从源码安装」完成环境安装：
+   ```bash
+   git clone https://github.com/rimesekai/LiveTranslate.git
+   cd LiveTranslate
+   ```
+2. 将 [user_settings.kamitsubaki.example.json](user_settings.kamitsubaki.example.json) 复制为 `user_settings.json`（或直接运行 `.venv\Scripts\python.exe sync_glossary.py` 自动生成并同步最新术语库），然后在设置面板填入你的翻译 API Key（如 DeepSeek）。
+3. 推荐配合日语专精模型 `kotoba-whisper-v2.0-faster`（放置到 `models/kotoba-whisper-v2.0-faster`，或在设置中选择其他 Whisper / SenseVoice 模型）。
+
+---
 
 Windows 实时音频翻译工具。捕获系统音频（WASAPI loopback）和可选的麦克风输入，语音识别后调用 LLM API 翻译，结果显示在透明悬浮字幕窗口上。
 

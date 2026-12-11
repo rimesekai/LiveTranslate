@@ -1,6 +1,29 @@
-# LiveTranslate
+# LiveTranslate (Kamitsubaki Edition / 神椿特化版)
 
 **English** | [中文](README_zh.md)
+
+> Forked from [TheDeathDragon/LiveTranslate](https://github.com/TheDeathDragon/LiveTranslate) (MIT License) with enhancements tailored for **KAMITSUBAKI / V.W.P Japanese VTuber livestream translation** and daily viewing stability.
+
+## Kamitsubaki Edition Highlights
+
+- **Kamitsubaki Glossary & Kotoba-Whisper Homophone Recovery**: Includes [glossaries/kamitsubaki.md](glossaries/kamitsubaki.md) and [sync_glossary.py](sync_glossary.py) covering V.W.P, KAMITSUBAKI / SINSEKAI / Musical Isotope names, concert & album titles, and ASR homophone correction with anti-hallucination guardrails.
+- **Live Japanese Draft Preview (`live_draft`)**: Streams a lightweight single-line gray Japanese preview at the bottom of the overlay while speaking (configurable interval, default `0.9s`), yielding priority to final VAD segments.
+- **In-Order Primary Translation & Thread-Safe Context**: Dedicated single-worker primary translation executor with `RLock`-protected history so concurrent requests never scramble dialogue context.
+- **Automatic Headphone / USB DAC Hotplug Recovery**: Uses Windows Core Audio (`IMMDeviceEnumerator` + `IMMNotificationClient`) to detect default output switches, same-port unplug/replug cycles, and dead WASAPI loopback streams, rebuilding capture automatically and refreshing the settings device dropdowns on open.
+- **Kotoba-Whisper & CUDA 12 DLL Auto-Registration**: Automatically registers bundled `nvidia/*/bin` DLL directories on Windows and disables `condition_on_previous_text` to reduce repetition during singing/BGM. Ships a sanitized preset at [user_settings.kamitsubaki.example.json](user_settings.kamitsubaki.example.json).
+- **Silent Launcher & UX Polish**: Adds [launch_silent.pyw](launch_silent.pyw) (`pythonw.exe` friendly, no console window), [start_with_ollama.bat](start_with_ollama.bat), `compact` overlay mode persistence, and left-click drag support for the subtitle window.
+
+### Quick Setup for Kamitsubaki Edition
+
+1. Clone this fork and run `install.bat`:
+   ```bash
+   git clone https://github.com/rimesekai/LiveTranslate.git
+   cd LiveTranslate
+   ```
+2. Copy [user_settings.kamitsubaki.example.json](user_settings.kamitsubaki.example.json) to `user_settings.json` (or run `.venv\Scripts\python.exe sync_glossary.py` to generate and sync the latest glossary), then enter your translation API key in Settings.
+3. Place `kotoba-whisper-v2.0-faster` under `models/kotoba-whisper-v2.0-faster` (or choose another Whisper / SenseVoice model in Settings).
+
+---
 
 Real-time audio translation for Windows. Captures system audio (WASAPI loopback) and optional microphone input, runs ASR, translates via LLM API, and displays results in a transparent overlay.
 
