@@ -86,6 +86,7 @@ class ControlPanel(QWidget):
 
     settings_changed = pyqtSignal(dict)
     model_changed = pyqtSignal(dict)
+    topic_changed = pyqtSignal(str)
     models_list_changed = pyqtSignal(list, int)
     subtitle_settings_changed = pyqtSignal(dict)
     _bench_result = pyqtSignal(str)
@@ -585,7 +586,12 @@ class ControlPanel(QWidget):
         prompt_group = QGroupBox(t("group_system_prompt"))
         prompt_layout = QVBoxLayout(prompt_group)
 
-        from translator import DEFAULT_PROMPT, PROMPT_PRESETS
+        from translator import (
+            DEFAULT_PROMPT,
+            LIVE_PRESET_META,
+            PROMPT_PRESETS,
+            PROMPT_PRESET_ORDER,
+        )
 
         # Preset selector
         preset_row = QHBoxLayout()
@@ -595,20 +601,52 @@ class ControlPanel(QWidget):
         self._prompt_preset.addItem(t("prompt_esports"), "esports")
         self._prompt_preset.addItem(t("prompt_anime"), "anime")
         self._prompt_preset.addItem(t("prompt_webid"), "webid")
+        is_zh = s.get("ui_lang", "zh") == "zh"
+        for item in LIVE_PRESET_META:
+            label = item["label_zh"] if is_zh else item["label_en"]
+            self._prompt_preset.addItem(label, item["key"])
         self._prompt_preset.addItem(t("prompt_custom"), "custom")
 
         current_prompt = s.get("system_prompt", DEFAULT_PROMPT)
-        preset_idx = 4  # default to custom
-        for i, key in enumerate(["daily", "esports", "anime", "webid"]):
-            if current_prompt.strip() == PROMPT_PRESETS[key].strip():
-                preset_idx = i
-                break
-        if current_prompt.strip() == DEFAULT_PROMPT.strip():
-            preset_idx = 0
+        saved_preset_key = s.get("prompt_preset")
+        matched_key = "custom"
+        if saved_preset_key in PROMPT_PRESETS and current_prompt.strip() == PROMPT_PRESETS[saved_preset_key].strip():
+            matched_key = saved_preset_key
+        else:
+            for key in PROMPT_PRESET_ORDER:
+                if current_prompt.strip() == PROMPT_PRESETS[key].strip():
+                    matched_key = key
+                    break
+            else:
+                if current_prompt.strip() == DEFAULT_PROMPT.strip():
+                    matched_key = "daily"
+        preset_idx = self._prompt_preset.findData(matched_key)
+        if preset_idx < 0:
+            preset_idx = self._prompt_preset.findData("custom")
         self._prompt_preset.setCurrentIndex(preset_idx)
         self._prompt_preset.currentIndexChanged.connect(self._on_prompt_preset_changed)
         preset_row.addWidget(self._prompt_preset, 1)
         prompt_layout.addLayout(preset_row)
+
+        # Stream topic note (persistent across preset switches)
+        topic_row = QHBoxLayout()
+        topic_label = QLabel(t("label_stream_topic"))
+        topic_row.addWidget(topic_label)
+        self._topic_edit = QTextEdit()
+        self._topic_edit.setMaximumHeight(54)
+        self._topic_edit.setPlaceholderText(t("stream_topic_placeholder"))
+        self._topic_edit.setPlainText(s.get("stream_topic", ""))
+        self._topic_debounce = QTimer()
+        self._topic_debounce.setSingleShot(True)
+        self._topic_debounce.setInterval(600)
+        self._topic_debounce.timeout.connect(self._apply_topic)
+        self._topic_edit.textChanged.connect(self._topic_debounce.start)
+        topic_row.addWidget(self._topic_edit, 1)
+        self._clear_topic_btn = QPushButton(t("btn_clear_topic"))
+        self._clear_topic_btn.setFixedWidth(56)
+        self._clear_topic_btn.clicked.connect(self._clear_topic)
+        topic_row.addWidget(self._clear_topic_btn)
+        prompt_layout.addLayout(topic_row)
 
         # Prompt text editor
         self._prompt_edit = QTextEdit()
@@ -1352,7 +1390,11 @@ class ControlPanel(QWidget):
         self._bench_btn.setText(t("testing"))
         self._bench_output.clear()
 
-        from translator import DEFAULT_PROMPT, LANGUAGE_DISPLAY
+        from translator import (
+            DEFAULT_PROMPT,
+            LANGUAGE_DISPLAY,
+            format_prompt_with_topic,
+        )
 
         src = LANGUAGE_DISPLAY.get(source_lang, source_lang)
         tgt = LANGUAGE_DISPLAY.get(target_lang, target_lang)
@@ -1361,6 +1403,9 @@ class ControlPanel(QWidget):
             prompt = prompt.format(source_lang=src, target_lang=tgt)
         except (KeyError, IndexError):
             pass
+        prompt = format_prompt_with_topic(
+            prompt, self._current_settings.get("stream_topic", "")
+        )
 
         run_benchmark(
             models, source_lang, target_lang, timeout_s, prompt, self._bench_result.emit
@@ -1436,29 +1481,56 @@ class ControlPanel(QWidget):
         from translator import DEFAULT_PROMPT, PROMPT_PRESETS
         key = self._prompt_preset.itemData(index)
         if key == "custom":
+            self._current_settings["prompt_preset"] = "custom"
             return
         prompt = PROMPT_PRESETS.get(key, DEFAULT_PROMPT)
+        self._current_settings["prompt_preset"] = key
+        if hasattr(self, "_prompt_debounce"):
+            self._prompt_debounce.stop()
+        self._prompt_edit.blockSignals(True)
         self._prompt_edit.setPlainText(prompt)
-        self._apply_prompt()
+        self._prompt_edit.blockSignals(False)
+        self._apply_prompt(preset_key=key)
 
-    def _apply_prompt(self):
+    def _apply_topic(self):
+        topic = self._topic_edit.toPlainText().strip()
+        self._current_settings["stream_topic"] = topic
+        self.topic_changed.emit(topic)
+        _save_settings(self._current_settings)
+        log.info(f"Stream topic updated ({len(topic)} chars)")
+
+    def _clear_topic(self):
+        if hasattr(self, "_topic_debounce"):
+            self._topic_debounce.stop()
+        self._topic_edit.blockSignals(True)
+        self._topic_edit.clear()
+        self._topic_edit.blockSignals(False)
+        self._apply_topic()
+
+    def _apply_prompt(self, preset_key=None):
         text = self._prompt_edit.toPlainText().strip()
         if text:
+            from translator import PROMPT_PRESETS, PROMPT_PRESET_ORDER
+            matched_key = "custom"
+            if preset_key in PROMPT_PRESETS and text == PROMPT_PRESETS[preset_key].strip():
+                matched_key = preset_key
+            else:
+                for key in PROMPT_PRESET_ORDER:
+                    if text == PROMPT_PRESETS[key].strip():
+                        matched_key = key
+                        break
             self._current_settings["system_prompt"] = text
+            self._current_settings["prompt_preset"] = matched_key
             active = self.get_active_model()
             if active:
                 self.model_changed.emit(active)
             _save_settings(self._current_settings)
-            log.info("System prompt updated")
-            # Update preset combo to reflect current state
-            from translator import PROMPT_PRESETS
+            log.info(f"System prompt updated (preset={matched_key})")
             self._prompt_preset.blockSignals(True)
-            matched = 4  # custom
-            for i, key in enumerate(["daily", "esports", "anime", "webid"]):
-                if text.strip() == PROMPT_PRESETS[key].strip():
-                    matched = i
-                    break
-            self._prompt_preset.setCurrentIndex(matched)
+            matched_idx = self._prompt_preset.findData(matched_key)
+            if matched_idx < 0:
+                matched_idx = self._prompt_preset.findData("custom")
+            self._prompt_preset.setCurrentIndex(matched_idx)
             self._prompt_preset.blockSignals(False)
 
     def _apply_settings(self):
@@ -1508,6 +1580,8 @@ class ControlPanel(QWidget):
         prompt_text = self._prompt_edit.toPlainText().strip()
         if prompt_text:
             self._current_settings["system_prompt"] = prompt_text
+        if hasattr(self, "_topic_edit"):
+            self._current_settings["stream_topic"] = self._topic_edit.toPlainText().strip()
         self._current_settings["timeout"] = self._timeout_spin.value()
         if hasattr(self, "_incremental_asr_cb"):
             self._on_timing_changed()

@@ -217,6 +217,7 @@ class LiveTranslateApp:
             temperature=config["translation"]["temperature"],
             streaming=config["translation"]["streaming"],
             system_prompt=config["translation"].get("system_prompt"),
+            stream_topic=config["translation"].get("stream_topic", ""),
         )
         self._translator.set_context_turns(
             config["translation"].get("context_window", 0)
@@ -282,6 +283,7 @@ class LiveTranslateApp:
         self._panel = panel
         panel.settings_changed.connect(self._on_settings_changed)
         panel.model_changed.connect(self._on_model_changed)
+        panel.topic_changed.connect(self._on_topic_changed)
         panel.models_list_changed.connect(self._on_models_list_changed)
 
     def _on_models_list_changed(self, models: list, active_idx: int):
@@ -473,13 +475,22 @@ class LiveTranslateApp:
 
             _save_settings(settings)
 
+    def _on_topic_changed(self, topic: str):
+        if self._translator is not None:
+            self._translator.set_stream_topic(topic)
+            log.info(f"Updated active translator stream_topic ({len(topic)} chars, history preserved)")
+
     def _on_model_changed(self, model_config: dict):
         log.info(
             f"Switching translator: {model_config['name']} ({model_config['model']})"
         )
         prompt = None
         if self._panel:
-            prompt = self._panel.get_settings().get("system_prompt")
+            panel_settings = self._panel.get_settings()
+            prompt = panel_settings.get("system_prompt")
+            stream_topic = panel_settings.get("stream_topic", "")
+        else:
+            stream_topic = self._config["translation"].get("stream_topic", "")
         if not prompt:
             prompt = self._config["translation"].get("system_prompt")
         timeout = 10
@@ -502,6 +513,7 @@ class LiveTranslateApp:
             timeout=timeout,
             overrides=model_config.get("overrides"),
             extra_body=model_config.get("extra_body"),
+            stream_topic=stream_topic,
         )
         context_turns = model_config.get(
             "context_turns", self._config["translation"].get("context_window", 0)

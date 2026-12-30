@@ -2,6 +2,7 @@ import json
 import logging
 import threading
 import time
+from pathlib import Path
 
 import httpx
 from openai import OpenAI
@@ -98,6 +99,61 @@ PROMPT_PRESETS = {
         "- Auto-correct likely ASR errors based on this verification context."
     ),
 }
+
+
+DEFAULT_TOPIC_INSTRUCTION = (
+    "本场直播背景（仅用于专名识别与语境消歧，禁止把背景信息编进字幕或扩写原话）："
+)
+
+
+def _load_live_presets():
+    """Load compiled KAMITSUBAKI presets from glossaries/live_presets.json if present."""
+    presets_path = Path(__file__).resolve().parent / "glossaries" / "live_presets.json"
+    extra_presets = {}
+    extra_meta = []
+    topic_instruction = DEFAULT_TOPIC_INSTRUCTION
+    if not presets_path.exists():
+        return extra_presets, extra_meta, topic_instruction
+    try:
+        data = json.loads(presets_path.read_text(encoding="utf-8"))
+        topic_instruction = data.get("topic_instruction") or DEFAULT_TOPIC_INSTRUCTION
+        for item in data.get("presets", []):
+            key = item.get("key")
+            compiled = item.get("compiled_prompt", "").strip()
+            if key and compiled:
+                extra_presets[key] = compiled
+                extra_meta.append(
+                    {
+                        "key": key,
+                        "label_zh": item.get("label_zh", key),
+                        "label_en": item.get("label_en", key),
+                    }
+                )
+    except Exception as e:
+        log.warning(f"Failed to load live_presets.json: {e}")
+    return extra_presets, extra_meta, topic_instruction
+
+
+_EXTRA_PRESETS, LIVE_PRESET_META, TOPIC_INSTRUCTION = _load_live_presets()
+PROMPT_PRESETS.update(_EXTRA_PRESETS)
+PROMPT_PRESET_ORDER = (
+    "daily",
+    "esports",
+    "anime",
+    "webid",
+    *(item["key"] for item in LIVE_PRESET_META),
+)
+
+
+def format_prompt_with_topic(
+    base_prompt: str, topic: str = "", instruction: str | None = None
+) -> str:
+    """Append an optional livestream topic note safely after template formatting."""
+    clean_topic = (topic or "").strip()
+    if not clean_topic:
+        return base_prompt
+    header = (instruction or TOPIC_INSTRUCTION).strip()
+    return f"{base_prompt.rstrip()}\n\n{header}\n{clean_topic}"
 
 
 def make_openai_client(
@@ -199,6 +255,7 @@ class Translator:
         overrides=None,
         extra_body=None,
         thinking_style=None,
+        stream_topic="",
     ):
         self._client = make_openai_client(api_base, api_key, proxy, timeout=timeout)
         self._no_system_role = no_system_role
@@ -230,6 +287,7 @@ class Translator:
         if self._extra_body:
             log.info(f"Translator extra_body: {self._extra_body}")
         self._system_prompt_template = system_prompt or DEFAULT_PROMPT
+        self._stream_topic = (stream_topic or "").strip()
         self._state_lock = threading.RLock()
         self._context_turns = 0
         self._history = []  # list of (source_text, translated_text)
@@ -259,6 +317,16 @@ class Translator:
         with self._state_lock:
             self._history.clear()
 
+    def set_stream_topic(self, topic: str):
+        """Update the optional livestream topic note without clearing history."""
+        with self._state_lock:
+            self._stream_topic = (topic or "").strip()
+
+    @property
+    def stream_topic(self) -> str:
+        with self._state_lock:
+            return self._stream_topic
+
     def _format_context(self) -> str:
         with self._state_lock:
             if self._context_turns <= 0 or not self._history:
@@ -287,6 +355,8 @@ class Translator:
         t._overrides = dict(self._overrides)
         t._extra_body = dict(self._extra_body)
         t._system_prompt_template = self._system_prompt_template
+        with self._state_lock:
+            t._stream_topic = self._stream_topic
         t._state_lock = threading.RLock()
         t._context_turns = 0
         t._history = []
@@ -306,6 +376,9 @@ class Translator:
         except (KeyError, IndexError, ValueError) as e:
             log.warning(f"Bad prompt template, falling back to default: {e}")
             prompt = DEFAULT_PROMPT.format(source_lang=src, target_lang=tgt)
+        with self._state_lock:
+            topic = self._stream_topic
+        prompt = format_prompt_with_topic(prompt, topic)
         if self._json_response:
             prompt += '\nRespond in JSON format: {"t": "translated text"}'
         return prompt
